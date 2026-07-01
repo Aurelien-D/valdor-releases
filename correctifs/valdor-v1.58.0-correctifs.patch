@@ -1,0 +1,228 @@
+diff --git a/electron/db.cjs b/electron/db.cjs
+index f92fc6f..b929dcd 100644
+--- a/electron/db.cjs
++++ b/electron/db.cjs
+@@ -638,10 +638,25 @@ function maybeDailyBackup() {
+ 
+ /** Full export (audio included): clean snapshot written wherever the user chose. */
+ function exportTo(targetPath) {
+-  // VACUUM INTO refuses to overwrite — the save dialog already confirmed the
+-  // replacement with the user, so honour it.
+-  fs.rmSync(String(targetPath), { force: true })
+-  db.exec(`VACUUM INTO '${String(targetPath).replace(/'/g, "''")}'`)
++  // Écriture ATOMIQUE : VACUUM INTO vers un temporaire puis rename. Supprimer la
++  // cible AVANT le VACUUM détruisait l'export précédent de l'utilisateur si le
++  // VACUUM échouait ensuite (disque plein, verrou). L'écrasement final reste
++  // voulu : le dialog d'enregistrement l'a déjà confirmé.
++  const target = String(targetPath)
++  const tmp = `${target}.valdor-tmp`
++  fs.rmSync(tmp, { force: true })
++  try {
++    db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`)
++    fs.rmSync(target, { force: true })
++    fs.renameSync(tmp, target)
++  } catch (e) {
++    try {
++      fs.rmSync(tmp, { force: true })
++    } catch {
++      /* ignore */
++    }
++    throw e
++  }
+ }
+ 
+ /**
+diff --git a/electron/finalize-release.cjs b/electron/finalize-release.cjs
+index 045961b..a3f9a9c 100644
+--- a/electron/finalize-release.cjs
++++ b/electron/finalize-release.cjs
+@@ -9,6 +9,7 @@
+ // les doublons. Sans latest.yml nulle part → échec franc (rien à publier).
+ const { spawnSync } = require('node:child_process')
+ const fs = require('node:fs')
++const path = require('node:path')
+ const { version } = require('../package.json')
+ 
+ const REPO = 'Aurelien-D/valdor-releases'
+@@ -82,6 +83,35 @@ for (const r of releases) {
+   }
+ }
+ 
++// ---- Mises à jour DIFFÉRENTIELLES : le .blockmap doit accompagner l'exe. ----
++// Sans lui, electron-updater retélécharge l'installeur COMPLET (~150 Mo) à
++// chaque version au lieu des seuls blocs modifiés (quelques Mo). electron-builder
++// le génère toujours pour NSIS ; s'il n'a pas survécu à la course des publishers,
++// on le repêche depuis release/ (où copy-artifacts.cjs l'a copié). Aucun blockmap
++// nulle part → publication refusée, comme pour latest.yml.
++const assetNames = new Set((complete.assets || []).map((a) => a.name))
++const relDir = path.join(__dirname, '..', 'release')
++let localBlockmaps = []
++try {
++  localBlockmaps = fs.readdirSync(relDir).filter((f) => f.endsWith('.blockmap') && f.includes(version))
++} catch {
++  /* release/ absent — on ne peut compter que sur les assets déjà en ligne */
++}
++if (![...assetNames].some((n) => n.endsWith('.blockmap')) && !localBlockmaps.length) {
++  console.error(`Aucun .blockmap ${version} (ni dans la release, ni dans release/) : chaque mise à jour retéléchargerait ~150 Mo. Publication refusée — relance le build complet.`)
++  process.exit(1)
++}
++for (const bm of localBlockmaps) {
++  if (assetNames.has(bm)) continue
++  // `gh release upload` retrouve aussi une release DRAFT par son tag.
++  const up = spawnSync(gh, ['release', 'upload', tag, path.join(relDir, bm), '--repo', REPO, '--clobber'], { stdio: 'inherit' })
++  if (up.status !== 0) {
++    console.error(`Échec de l'upload de ${bm} — publication refusée (mises à jour différentielles impossibles sans lui).`)
++    process.exit(1)
++  }
++  console.log(`-> ${bm} uploadé (mises à jour différentielles actives)`)
++}
++
+ // Publie la complète (no-op si elle l'était déjà). Le tag est créé/réutilisé ici.
+ if (complete.draft) {
+   ghJson(['api', '-X', 'PATCH', `repos/${REPO}/releases/${complete.id}`, '-F', 'draft=false'], 'publication de la release complète')
+diff --git a/electron/main.cjs b/electron/main.cjs
+index 5d55f2c..8f08395 100644
+--- a/electron/main.cjs
++++ b/electron/main.cjs
+@@ -83,16 +83,42 @@ if (!app.requestSingleInstanceLock()) {
+     const extra = Array.isArray(s.osRoots) ? s.osRoots.filter((r) => typeof r === 'string' && r.trim()) : []
+     return [...def, ...extra].filter(Boolean)
+   }
++  // Canonicalise en RÉSOLVANT les liens symboliques/jonctions — path.resolve ne
++  // les suit pas : une jonction Documents\X → C:\ ferait passer file:read/mutate
++  // hors des racines autorisées. Cible inexistante (write_file) : on canonicalise
++  // l'ancêtre existant le plus profond puis on recolle le reste, pour que le test
++  // de préfixe porte toujours sur un chemin réel.
++  const realCanonical = (p) => {
++    let base = path.resolve(p)
++    let rest = ''
++    for (;;) {
++      try {
++        return path.join(fs.realpathSync(base), rest)
++      } catch {
++        const parent = path.dirname(base)
++        if (parent === base) return path.join(base, rest)
++        rest = rest ? path.join(path.basename(base), rest) : path.basename(base)
++        base = parent
++      }
++    }
++  }
++  // Racines et cible passent par la MÊME canonicalisation (un Documents redirigé
++  // vers OneDrive reste cohérent des deux côtés du test).
+   const underRoot = (p, roots) => {
+     let real
+     try {
+-      real = path.resolve(p)
++      real = realCanonical(p)
+     } catch {
+       return false
+     }
+     const low = real.toLowerCase()
+     return roots.some((r) => {
+-      const rr = path.resolve(r).toLowerCase()
++      let rr
++      try {
++        rr = realCanonical(r).toLowerCase()
++      } catch {
++        return false
++      }
+       return low === rr || low.startsWith(rr.endsWith(path.sep) ? rr : rr + path.sep)
+     })
+   }
+@@ -428,15 +454,18 @@ Write-Output 'OK'
+         .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
+         .split(/[/?#\s]/)[0]
+         .trim()
+-    // Forme d'un compte/orga GitHub : on n'accepte QUE ça. Un kv 'updateOwner'
+-    // corrompu ou injecté (accès local en écriture) ne doit pas pouvoir
+-    // détourner le feed vers un dépôt arbitraire — surtout sans signature de code.
+-    const GH_OWNER = /^[a-z\d](?:[a-z\d-]{0,38})$/i
++    // ALLOWLIST des comptes de mise à jour. Le kv 'updateOwner' est écritable par
++    // le renderer (db:kv-set) : sans signature de code, accepter n'importe quel
++    // compte GitHub au format valide permettrait à un renderer compromis de
++    // détourner le feed vers un dépôt arbitraire et d'installer un binaire
++    // hostile au prochain cycle de 6 h. Seuls les comptes listés ICI sont
++    // suivis ; tout autre valeur retombe sur le défaut (jamais un blocage muet).
++    const ALLOWED_OWNERS = ['aurelien-d']
+     let owner = 'Aurelien-D'
+     try {
+       const v = JSON.parse(db.kvGetRaw('updateOwner') ?? 'null')
+       const cand = typeof v === 'string' ? normalizeOwner(v) : ''
+-      if (cand && GH_OWNER.test(cand)) owner = cand
++      if (cand && ALLOWED_OWNERS.includes(cand.toLowerCase())) owner = cand
+     } catch {
+       /* ignore */
+     }
+@@ -845,12 +874,13 @@ Write-Output 'OK'
+       try {
+         const abs = path.resolve(file)
+         if (op === 'list') {
+-          const entries = fs
+-            .readdirSync(abs, { withFileTypes: true })
+-            .slice(0, 500)
+-            .map((d) => `${d.isDirectory() ? '[dossier] ' : ''}${d.name}`)
+-          osAudit({ verb: 'file:list', path: abs, n: entries.length })
+-          return { ok: true, text: entries.length ? entries.join('\n') : '(dossier vide)' }
++          const all = fs.readdirSync(abs, { withFileTypes: true })
++          const entries = all.slice(0, 500).map((d) => `${d.isDirectory() ? '[dossier] ' : ''}${d.name}`)
++          osAudit({ verb: 'file:list', path: abs, n: entries.length, total: all.length })
++          // Troncature EXPLICITE (comme file:read) : l'agent doit savoir que la
++          // liste est incomplète au lieu de conclure qu'un fichier n'existe pas.
++          const text = entries.length ? entries.join('\n') : '(dossier vide)'
++          return { ok: true, text: all.length > 500 ? `${text}\n[… liste tronquée : ${all.length - 500} entrées non affichées]` : text }
+         }
+         const stat = fs.statSync(abs)
+         if (stat.size > 2_000_000) return { ok: false, error: 'Fichier trop volumineux à lire.' }
+diff --git a/electron/mobile.cjs b/electron/mobile.cjs
+index 535fe52..4b34b29 100644
+--- a/electron/mobile.cjs
++++ b/electron/mobile.cjs
+@@ -17,6 +17,13 @@ const path = require('node:path')
+ 
+ const BODY_LIMIT = 8 * 1024 * 1024 // 8 Mo (autorise un import de collection complet)
+ const ENTITY_NAMES = new Set(['notes', 'tasks', 'reminders', 'projects'])
++// MÊME allowlist que l'IPC bureau (secret:set, main.cjs) : googleRefreshToken
++// n'est écrit QUE par google.cjs (main) — un client mobile/local ne doit pas
++// pouvoir l'écraser (substitution de compte / déni de connexion).
++const SECRET_WRITABLE = new Set(['openaiKey', 'googleClientId', 'googleClientSecret'])
++// Plafond de connexions SSE simultanées : évite l'accumulation de sockets
++// zombies (onglets fantômes, reconnexions agressives) sur un serveur sans état.
++const SSE_MAX_CLIENTS = 16
+ 
+ /** Première IPv4 Tailscale (CGNAT 100.64.0.0/10) de la machine, ou null si Tailscale est absent. */
+ function tailscaleIp() {
+@@ -63,9 +70,12 @@ async function handleApi(method, rawUrl, bodyText, db) {
+     if (method === 'DELETE') { db.kvDel(key); return { status: 204 } }
+   }
+ 
+-  // secret : PUT /api/secret/<name> (ex. openaiKey modifiée depuis le téléphone ; lecture = /api/boot)
++  // secret : PUT /api/secret/<name> (ex. openaiKey modifiée depuis le téléphone ; lecture = /api/boot).
++  // Borné à l'allowlist SECRET_WRITABLE — jamais googleRefreshToken ni un nom arbitraire.
+   if (method === 'PUT' && seg[0] === 'secret' && seg.length === 2) {
+-    db.secretSet(decodeURIComponent(seg[1]), bodyText)
++    const name = decodeURIComponent(seg[1])
++    if (!SECRET_WRITABLE.has(name)) return json(403, { error: 'secret non modifiable' })
++    db.secretSet(name, bodyText)
+     return { status: 204 }
+   }
+ 
+@@ -134,7 +144,10 @@ function isMutation(method, urlPath) {
+ /** Hôte autorisé : IP Tailscale, loopback, ou un nom MagicDNS *.ts.net (cas Tailscale Serve / HTTPS). */
+ function hostAllowed(rawHost, ip) {
+   const host = String(rawHost || '').split(':')[0].toLowerCase()
+-  return !host || host === ip || host === 'localhost' || host === '127.0.0.1' || host.endsWith('.ts.net')
++  // Host ABSENT (client HTTP/1.0 artisanal) : refusé — toute la garde
++  // anti-DNS-rebinding repose sur cet en-tête, un vide la contournerait.
++  if (!host) return false
++  return host === ip || host === 'localhost' || host === '127.0.0.1' || host.endsWith('.ts.net')
+ }
+ 
+ /**
+@@ -166,6 +179,7 @@ function createMobileServer({ port, distDir, db, onMutation, onError }) {
+     const bare = urlPath.split('?')[0]
+     // Flux d'évènements (SSE) : le téléphone s'y abonne pour la synchro temps réel.
+     if (req.method === 'GET' && bare === '/api/events') {
++      if (sseClients.size >= SSE_MAX_CLIENTS) { res.writeHead(503).end(); return }
+       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' })
+       res.write(': ok\n\n')
+       sseClients.add(res)
